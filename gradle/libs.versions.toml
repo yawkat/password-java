@@ -1,7 +1,7 @@
 [versions]
 jackson = "2.23.0"
 # Micronaut platform BOM, applied to :server by the Micronaut Gradle plugin
-micronaut-platform = "5.2.7"
+micronaut-platform = "5.2.8"
 lombok = "1.18.48"
 slf4j = "2.0.20"
 kotlin = "2.4.21"
@@ -11,7 +11,7 @@ compose-material3 = "1.9.0"
 androidx-lifecycle = "2.11.0"
 kotlinx-coroutines = "1.11.0"
 # Android Gradle Plugin. It is only put on the build classpath when the Android build is enabled, see build.gradle.kts.
-agp = "9.5.1"
+agp = "9.5.3"
 androidx-activity = "1.13.0"
 # the passkey provider of the Android app (Android 14 and later)
 androidx-credentials = "1.6.0"
