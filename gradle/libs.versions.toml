@@ -1,17 +1,17 @@
 [versions]
 jackson = "2.23.0"
 # Micronaut platform BOM, applied to :server by the Micronaut Gradle plugin
-micronaut-platform = "5.2.7"
+micronaut-platform = "5.2.8"
 lombok = "1.18.48"
 slf4j = "2.0.20"
-kotlin = "2.4.21"
-compose = "1.12.2"
+kotlin = "2.5.0"
+compose = "1.13.0"
 # the version the compose gradle plugin 1.12.1 pairs with (ComposeBuildConfig.composeMaterial3Version)
-compose-material3 = "1.9.0"
+compose-material3 = "1.13.0"
 androidx-lifecycle = "2.11.0"
 kotlinx-coroutines = "1.11.0"
 # Android Gradle Plugin. It is only put on the build classpath when the Android build is enabled, see build.gradle.kts.
-agp = "9.5.1"
+agp = "9.5.3"
 androidx-activity = "1.13.0"
 # the passkey provider of the Android app (Android 14 and later)
 androidx-credentials = "1.6.0"
@@ -63,7 +63,7 @@ androidx-test-junit = { module = "androidx.test.ext:junit", version.ref = "andro
 [plugins]
 lombok = { id = "io.freefair.lombok", version = "9.8.3" }
 # the minimal variant of io.micronaut.application: same DSL, without the docker/graalvm/aot/test-resources/openrewrite plugins
-micronaut-application = { id = "io.micronaut.minimal.application", version = "5.0.2" }
+micronaut-application = { id = "io.micronaut.minimal.application", version = "5.1.0" }
 kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 compose = { id = "org.jetbrains.compose", version.ref = "compose" }
