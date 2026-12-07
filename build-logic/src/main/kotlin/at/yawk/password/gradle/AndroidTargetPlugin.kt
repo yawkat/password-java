@@ -29,7 +29,9 @@ class AndroidTargetPlugin : Plugin<Project> {
         val kotlin = project.extensions.getByName("kotlin") as ExtensionAware
         kotlin.extensions.configure<KotlinMultiplatformAndroidLibraryTarget>("android") {
             namespace = "at.yawk.password.app"
-            compileSdk = version("android-compileSdk").toInt()
+            compileSdk {
+                version = release(version("android-compileSdk").toInt()) { minorApiLevel = version("android-compileSdkMinor").toInt() }
+            }
             minSdk = version("android-minSdk").toInt()
             buildToolsVersion = version("android-buildTools")
             compilerOptions {

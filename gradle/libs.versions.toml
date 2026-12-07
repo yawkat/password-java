@@ -21,6 +21,8 @@ zxing = "3.5.4"
 androidx-test = "1.7.0"
 androidx-test-junit = "1.3.0"
 android-compileSdk = "37"
+# Compose 1.13 needs 37.1 or later
+android-compileSdkMinor = "1"
 # newer than AGP's default (36.0.0)
 android-buildTools = "37.0.0"
 # Android 10
