@@ -447,6 +447,17 @@
    "pom": "sha256-pWM6vVNGfOuRYi2B8umCCAh3FF4LduG3V4hxVDSIXQs="
   }
  },
+ "https://registry.npmjs.org/@noble": {
+  "curves/-/curves-2.4.0": {
+   "tgz": "sha256-VSeccbAgHWwOWNAgbRWCU1ngKjky8ya6e3kJrC0zSqk="
+  },
+  "hashes/-/hashes-2.4.0": {
+   "tgz": "sha256-4ZRhSbeAAXslZPzAkssBwE4dfyBifQKWwX2oho9ENtw="
+  },
+  "post-quantum/-/post-quantum-0.7.1": {
+   "tgz": "sha256-6YlHSF/zPDIs51+K4yz3BBpRDcqbgTXxBHXIwQyVa6s="
+  }
+ },
  "https://repo.maven.apache.org/maven2": {
   "ch/qos/logback#logback-classic/1.5.37": {
    "jar": "sha256-/Wj/WqJ2CFesW3rTAemLxsGKdNYNfgFtoaYIMHye6tc=",

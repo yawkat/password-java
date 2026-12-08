@@ -6,8 +6,8 @@ import lombok.ToString;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * A WebAuthn credential (passkey) of the password vault: an ES256 (ECDSA P-256 with SHA-256) key pair for one relying
- * party. Binary values are base64url without padding, as in WebAuthn's JSON. See
+ * A WebAuthn credential (passkey) of the password vault: a key pair for one relying party, of one of the
+ * {@linkplain at.yawk.password.passkey.PasskeyAuthenticator.Algorithm algorithms} that we support. Binary values are base64url without padding, as in WebAuthn's JSON. See
  * {@link at.yawk.password.passkey.PasskeyAuthenticator} for creating and using them.
  *
  * <p>The setters keep the text fields non-null (a JSON {@code null} becomes empty), like those of {@link OtpAccount}.
@@ -42,7 +42,8 @@ public class Passkey {
      */
     private String userDisplayName = "";
     /**
-     * The private scalar of the P-256 key, 32 bytes. Excluded from {@link #toString()}, like
+     * The private key, which also tells the algorithm: the 32-byte private scalar of an ES256 (P-256) key, or the PKCS#8
+     * encoding of a key of any other algorithm. Excluded from {@link #toString()}, like
      * {@link PasswordEntry#getValue()}.
      */
     @ToString.Exclude

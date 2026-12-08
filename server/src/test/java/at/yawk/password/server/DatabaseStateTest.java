@@ -59,13 +59,34 @@ public class DatabaseStateTest {
     }
 
     @Test
+    public void testSignatureEncoding() {
+        byte[] signature = new byte[AuthProtocol.signatureLength(AuthProtocol.VERSION_HYBRID)];
+        signature[signature.length - 1] = 0x40;
+        String encoded = AuthProtocol.encodeSignature(AuthProtocol.VERSION_HYBRID, signature);
+        Assert.assertTrue(encoded.endsWith("QA=="));
+        Assert.assertEquals(AuthProtocol.decodeSignature(AuthProtocol.VERSION_HYBRID, encoded), signature);
+        // the same bytes with an unused bit set: refused, so that every signature has one encoding
+        String other = encoded.substring(0, encoded.length() - 3) + "B==";
+        Assert.assertNull(AuthProtocol.decodeSignature(AuthProtocol.VERSION_HYBRID, other));
+        // hex for the other version
+        Assert.assertNull(AuthProtocol.decodeSignature(AuthProtocol.VERSION_ED25519, encoded));
+        Assert.assertNull(AuthProtocol.decodeSignature(AuthProtocol.VERSION_HYBRID, "ab".repeat(64)));
+    }
+
+    @Test
     public void testParseAuthHeader() {
         String nonce = "0123456789abcdef0123456789abcdef";
-        String sig = "ab".repeat(AuthProtocol.SIGNATURE_LENGTH);
+        String sig = "ab".repeat(AuthProtocol.ED25519_SIGNATURE_LENGTH);
         DatabaseState.AuthHeader header = DatabaseState.parseAuthHeader("123 " + nonce + " " + sig.toUpperCase());
         Assert.assertNotNull(header);
         Assert.assertEquals(header.timestamp(), 123);
         Assert.assertEquals(header.nonceHex(), nonce);
+        // the signature is only decoded once the version is known
+        Assert.assertEquals(header.signature(), sig.toUpperCase());
+        String hybrid = "A".repeat(4500);
+        Assert.assertNotNull(DatabaseState.parseAuthHeader("123 " + nonce + " " + hybrid));
+        Assert.assertNull(DatabaseState.parseAuthHeader("123 " + nonce + " " + hybrid + "A"));
+        Assert.assertNull(DatabaseState.parseAuthHeader("123 " + nonce + " "));
 
         Assert.assertNull(DatabaseState.parseAuthHeader(null));
         Assert.assertNull(DatabaseState.parseAuthHeader(""));
@@ -77,7 +98,6 @@ public class DatabaseStateTest {
         Assert.assertNull(DatabaseState.parseAuthHeader("99999999999999999999 " + nonce + " " + sig));
         Assert.assertNull(DatabaseState.parseAuthHeader("123 " + nonce.toUpperCase() + " " + sig));
         Assert.assertNull(DatabaseState.parseAuthHeader("123 " + nonce.substring(2) + " " + sig));
-        Assert.assertNull(DatabaseState.parseAuthHeader("123 " + nonce + " " + sig.substring(2)));
         Assert.assertNull(DatabaseState.parseAuthHeader("123 " + nonce.replace('0', 'x') + " " + sig));
         // non-ASCII digits
         Assert.assertNull(DatabaseState.parseAuthHeader("١٢٣ " + nonce + " " + sig));

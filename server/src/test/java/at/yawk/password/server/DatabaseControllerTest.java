@@ -102,14 +102,20 @@ public class DatabaseControllerTest {
         // malformed registrations
         Assert.assertEquals(put("/register", null, new byte[10]), HttpStatus.BAD_REQUEST);
         Assert.assertEquals(put("/register", null, new byte[0]), HttpStatus.BAD_REQUEST);
-        Assert.assertEquals(put("/register", null, ServerAuth.withByte(auth.registration(), 0, 2)),
+        Assert.assertEquals(put("/register", null, ServerAuth.withByte(auth.registration(), 0, 3)),
+                            HttpStatus.BAD_REQUEST);
+        // version 1 with the length of version 2
+        Assert.assertEquals(put("/register", null, ServerAuth.withByte(auth.registration(), 0, 1)),
+                            HttpStatus.BAD_REQUEST);
+        // version 2 without the ML-DSA key
+        Assert.assertEquals(put("/register", null, java.util.Arrays.copyOf(auth.registration(), 65)),
                             HttpStatus.BAD_REQUEST);
 
         register();
         HttpResponse<byte[]> salt = send(HttpRequest.GET("/salt"));
         Assert.assertEquals(salt.getStatus(), HttpStatus.OK);
         byte[] expected = new byte[AuthProtocol.SALT_RESPONSE_LENGTH];
-        expected[0] = AuthProtocol.VERSION;
+        expected[0] = AuthProtocol.VERSION_HYBRID;
         System.arraycopy(auth.salt, 0, expected, 1, auth.salt.length);
         Assert.assertEquals(salt.getBody().orElseThrow(), expected);
 
@@ -210,6 +216,82 @@ public class DatabaseControllerTest {
                                                       db[AuthProtocol.BLOB_INSTALL_SALT_OFFSET + 5] ^ 1)),
                             HttpStatus.BAD_REQUEST);
         Assert.assertEquals(getDb(auth.header("GET", "/db", new byte[0])).getStatus(), HttpStatus.NOT_FOUND);
+    }
+
+    /**
+     * A registration of version 1 (Ed25519 alone) works until a request signed with it upgrades it to version 2.
+     */
+    @Test
+    public void testUpgrade() throws Exception {
+        ServerAuth old = new ServerAuth(AuthProtocol.VERSION_ED25519);
+        Assert.assertEquals(put("/register", null, old.registration()), HttpStatus.OK);
+        Assert.assertEquals(send(HttpRequest.GET("/salt")).getBody().orElseThrow()[0], AuthProtocol.VERSION_ED25519);
+        byte[] db = old.database(100);
+        Assert.assertEquals(put("/db", old.header("PUT", "/db", db), db), HttpStatus.OK);
+        // an upgrade can't be registered: it must be signed
+        Assert.assertEquals(put("/register", null, old.registration(AuthProtocol.VERSION_HYBRID)),
+                            HttpStatus.FORBIDDEN);
+
+        byte[] upgrade = old.registration(AuthProtocol.VERSION_HYBRID);
+        Assert.assertEquals(put("/upgrade", null, upgrade), HttpStatus.FORBIDDEN);
+        Assert.assertEquals(put("/upgrade", new ServerAuth(AuthProtocol.VERSION_ED25519).header("PUT", "/upgrade", upgrade),
+                                upgrade), HttpStatus.FORBIDDEN);
+        // of another salt or Ed25519 key, or not of version 2
+        ServerAuth other = new ServerAuth();
+        for (byte[] body : new byte[][]{
+                ServerAuth.withByte(upgrade, 1, upgrade[1] ^ 1),
+                ServerAuth.withByte(upgrade, AuthProtocol.REGISTRATION_ED25519_OFFSET,
+                                    upgrade[AuthProtocol.REGISTRATION_ED25519_OFFSET] ^ 1),
+                old.registration(AuthProtocol.VERSION_ED25519),
+                other.registration(),
+        }) {
+            Assert.assertEquals(put("/upgrade", old.header("PUT", "/upgrade", body), body), HttpStatus.BAD_REQUEST);
+        }
+        // the 2FA vault is not registered
+        Assert.assertEquals(put("/totp/upgrade", old.header("PUT", "/totp/upgrade", upgrade), upgrade),
+                            HttpStatus.FORBIDDEN);
+
+        Assert.assertEquals(put("/upgrade", old.header("PUT", "/upgrade", upgrade), upgrade), HttpStatus.OK);
+        Assert.assertEquals(send(HttpRequest.GET("/salt")).getBody().orElseThrow()[0], AuthProtocol.VERSION_HYBRID);
+        Assert.assertEquals(server.getDataDirectory().resolve("verifier").toFile().length(), upgrade.length);
+        // Ed25519 alone is no longer accepted
+        Assert.assertEquals(getDb(old.header("GET", "/db", new byte[0])).getStatus(), HttpStatus.FORBIDDEN);
+        old.version = AuthProtocol.VERSION_HYBRID;
+        HttpResponse<byte[]> response = getDb(old.header("GET", "/db", new byte[0]));
+        Assert.assertEquals(response.getStatus(), HttpStatus.OK);
+        Assert.assertEquals(response.getBody().orElseThrow(), db);
+        // once only: 409 whatever the signature, as a device that read version 1 before signs it with version 1
+        Assert.assertEquals(put("/upgrade", old.header("PUT", "/upgrade", upgrade), upgrade), HttpStatus.CONFLICT);
+        old.version = AuthProtocol.VERSION_ED25519;
+        Assert.assertEquals(put("/upgrade", old.header("PUT", "/upgrade", upgrade), upgrade), HttpStatus.CONFLICT);
+        // version 1 signatures are refused, but not counted towards the backoff: an outdated device can't lock out
+        // the others
+        for (int i = 0; i < DatabaseState.FREE_FAILURES + 3; i++) {
+            Assert.assertEquals(getDb(old.header("GET", "/db", new byte[0])).getStatus(), HttpStatus.FORBIDDEN);
+        }
+        old.version = AuthProtocol.VERSION_HYBRID;
+        Assert.assertEquals(getDb(old.header("GET", "/db", new byte[0])).getStatus(), HttpStatus.OK);
+    }
+
+    /**
+     * Both signatures must be valid: neither one of them broken, nor the version 1 signature alone.
+     */
+    @Test
+    public void testHybridSignatureRequired() throws Exception {
+        register();
+        Assert.assertEquals(putDb(auth.database(100)), HttpStatus.OK);
+        String[] parts = auth.header("GET", "/db", new byte[0]).split(" ");
+        byte[] signature = java.util.Base64.getDecoder().decode(parts[2]);
+        for (int index : new int[]{ 0, signature.length - 1 }) {
+            byte[] broken = ServerAuth.withByte(signature, index, signature[index] ^ 1);
+            Assert.assertEquals(getDb(parts[0] + " " + parts[1] + " " +
+                                      java.util.Base64.getEncoder().encodeToString(broken)).getStatus(),
+                                HttpStatus.FORBIDDEN);
+        }
+        auth.version = AuthProtocol.VERSION_ED25519;
+        Assert.assertEquals(getDb(auth.header("GET", "/db", new byte[0])).getStatus(), HttpStatus.FORBIDDEN);
+        auth.version = AuthProtocol.VERSION_HYBRID;
+        Assert.assertEquals(getDb(String.join(" ", parts)).getStatus(), HttpStatus.OK);
     }
 
     @Test

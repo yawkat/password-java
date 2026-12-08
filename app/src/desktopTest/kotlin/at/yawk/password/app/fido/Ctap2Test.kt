@@ -15,6 +15,7 @@ import java.security.spec.ECGenParameterSpec
 import java.security.spec.ECParameterSpec
 import java.security.spec.ECPoint
 import java.security.spec.ECPublicKeySpec
+import java.security.spec.X509EncodedKeySpec
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -131,6 +132,30 @@ class Ctap2Test {
         assertEquals(listOf("FIDO_2_0"), info!![1L])
         assertContentEquals(ByteArray(16), info[3L] as ByteArray)
         assertEquals(mapOf("rk" to true, "up" to true, "uv" to true, "plat" to false), info[4L])
+        assertEquals(
+            listOf(-49L, -50L, -48L, -35L, -257L, -7L).map { mapOf("alg" to it, "type" to "public-key") },
+            info[10L],
+        )
+    }
+
+    @Test
+    fun strongestAlgorithm() {
+        val (status, response) = call(CMD_MAKE_CREDENTIAL, makeCredentialParameters(algorithms = listOf(-7, -257, -49)))
+        assertEquals(CTAP2_OK, status)
+        val passkey = passkeys.single()
+        assertEquals(PasskeyAuthenticator.Algorithm.ML_DSA_65, PasskeyAuthenticator.algorithm(passkey))
+        val authData = response!![2L] as ByteArray
+        assertContentEquals(PasskeyAuthenticator.registrationAuthData(passkey, true), authData)
+
+        val (getStatus, assertion) = call(CMD_GET_ASSERTION, getAssertionParameters())
+        assertEquals(CTAP2_OK, getStatus)
+        val publicKey = KeyFactory.getInstance("ML-DSA")
+            .generatePublic(X509EncodedKeySpec(PasskeyAuthenticator.spkiPublicKey(passkey)))
+        val verifier = Signature.getInstance("ML-DSA")
+        verifier.initVerify(publicKey)
+        verifier.update(assertion!![2L] as ByteArray)
+        verifier.update(clientDataHash)
+        assertTrue(verifier.verify(assertion[3L] as ByteArray))
     }
 
     @Test
@@ -189,7 +214,7 @@ class Ctap2Test {
 
     @Test
     fun unsupportedAlgorithm() {
-        val (status, _) = call(CMD_MAKE_CREDENTIAL, makeCredentialParameters(algorithms = listOf(-257)))
+        val (status, _) = call(CMD_MAKE_CREDENTIAL, makeCredentialParameters(algorithms = listOf(-8)))
         assertEquals(CTAP2_ERR_UNSUPPORTED_ALGORITHM, status)
         assertTrue(requests.isEmpty())
     }

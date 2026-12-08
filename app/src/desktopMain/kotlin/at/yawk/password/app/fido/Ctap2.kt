@@ -72,7 +72,7 @@ class Ctap2(
         7L to MAX_CREDENTIAL_COUNT_IN_LIST,
         8L to MAX_CREDENTIAL_ID_LENGTH,
         9L to listOf("usb"),
-        10L to listOf(mapOf("type" to "public-key", "alg" to PasskeyAuthenticator.COSE_ES256)),
+        10L to PasskeyAuthenticator.Algorithm.coseIdentifiers().map { mapOf("type" to "public-key", "alg" to it) },
     )
 
     private suspend fun makeCredential(parameters: Map<*, *>): Map<Long, Any> {
@@ -81,11 +81,12 @@ class Ctap2(
         val rpId = rp.string("id")
         val user = parameters.map(3L)
         val userId = user.bytes("id")
-        val es256 = parameters.list(4L).any {
-            val credentialParameters = it as? Map<*, *> ?: throw CtapError(CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
-            credentialParameters["type"] == "public-key" &&
-                credentialParameters["alg"] == PasskeyAuthenticator.COSE_ES256
-        }
+        val algorithm = PasskeyAuthenticator.Algorithm.choose(
+            parameters.list(4L).mapNotNull {
+                val credentialParameters = it as? Map<*, *> ?: throw CtapError(CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
+                if (credentialParameters["type"] == "public-key") credentialParameters["alg"] as? Long else null
+            },
+        )
         val excludeList = credentialIds(parameters.optionalList(5L))
         val options = parameters.optionalMap(7L)
         if (options?.get("up") == false) {
@@ -98,7 +99,7 @@ class Ctap2(
         if (userId.isEmpty() || userId.size > 64) {
             throw CtapError(CTAP1_ERR_INVALID_LENGTH)
         }
-        if (!es256) {
+        if (algorithm == null) {
             throw CtapError(CTAP2_ERR_UNSUPPORTED_ALGORITHM)
         }
         val passkey = PasskeyAuthenticator.create(
@@ -107,6 +108,7 @@ class Ctap2(
             user.optionalString("name").orEmpty(),
             user.optionalString("displayName").orEmpty(),
             clock(),
+            algorithm,
         )
         return when (ask(PasskeyRequest.Create(passkey, excludeList))) {
             PasskeyOutcome.Created -> mapOf(

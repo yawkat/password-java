@@ -125,13 +125,16 @@ class PasskeyActivity : ComponentActivity() {
         if (!withContext(Dispatchers.IO) { caller.mayUse(options.rpId) }) {
             return fail(CreatePublicKeyCredentialDomException(SecurityError(), "${caller.origin} may not use ${options.rpId}"))
         }
-        if (!options.isEs256) {
-            return fail(CreatePublicKeyCredentialDomException(NotSupportedError(), "Only ES256 is supported"))
-        }
+        val algorithm = options.algorithm
+            ?: return fail(CreatePublicKeyCredentialDomException(NotSupportedError(), "No supported algorithm"))
         val passkey = try {
-            PasskeyAuthenticator.create(
-                options.rpId, options.userId, options.userName, options.userDisplayName, System.currentTimeMillis(),
-            )
+            // an RSA key takes a moment
+            withContext(Dispatchers.Default) {
+                PasskeyAuthenticator.create(
+                    options.rpId, options.userId, options.userName, options.userDisplayName,
+                    System.currentTimeMillis(), algorithm,
+                )
+            }
         } catch (e: IllegalArgumentException) {
             return fail(CreateCredentialUnknownException("Invalid request: ${e.message}"))
         }

@@ -38,6 +38,11 @@ bouncycastle-bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version = "1
 jopt-simple = { module = "net.sf.jopt-simple:jopt-simple", version = "5.0.4" }
 # Argon2id (WebAssembly) for the emergency web client that the server serves
 hash-wasm = { module = "org.webjars.npm:hash-wasm", version = "4.13.0" }
+# ML-DSA for the web client: npm tarballs from the "npm" ivy repository of settings.gradle.kts. The versions of hashes
+# and curves are the exact ones that post-quantum depends on.
+noble-post-quantum = { module = "@noble:post-quantum", version = "0.7.1" }
+noble-hashes = { module = "@noble:hashes", version = "2.4.0" }
+noble-curves = { module = "@noble:curves", version = "2.4.0" }
 # versions managed by the Micronaut platform BOM
 logback-classic = { module = "ch.qos.logback:logback-classic" }
 micronaut-http-server = { module = "io.micronaut:micronaut-http-server" }

@@ -35,18 +35,30 @@ The client encodes the master password as UTF-8 (`password` below).
 
 ## Key derivation
 
-Protocol version 1, the only one:
-
 ```
 root         = Argon2id(password, salt = install_salt, memory = 64 MiB, iterations = 4, parallelism = 4, length = 32)
 auth_seed    = HKDF-SHA256(ikm = root, salt = none, info = "at.yawk.password/v1/auth", length = 32)
 auth_key     = Ed25519 private key with seed auth_seed
+ml_dsa_seed  = HKDF-SHA256(ikm = root, salt = none, info = "at.yawk.password/v2/auth-ml-dsa-65", length = 32)
+ml_dsa_key   = ML-DSA-65 key pair of ML-DSA.KeyGen_internal(ml_dsa_seed) (FIPS 204)
 blob_key     = HKDF-SHA256(ikm = root, salt = blob_salt, info = "at.yawk.password/v1/container", length = 32)
 ```
 
+There are two protocol versions, which differ only in how requests are signed:
+
+- **Version 2** (`VERSION_HYBRID`): with both `auth_key` and `ml_dsa_key`. The server checks both signatures, so a
+  request is only forged by breaking both Ed25519 and ML-DSA-65. Clients register with this version.
+- **Version 1** (`VERSION_ED25519`): with `auth_key` alone. Only for registrations made before version 2, which
+  clients [upgrade](#put-upgrade) to version 2 on their next load. 256-bit elliptic curves may be broken sooner than
+  expected, so Ed25519 alone is not enough.
+
+The key derivation is the same for both, so the upgrade needs no new password or install salt, and an exported key
+works with either.
+
 Argon2id is version 0x13 without secret or associated data. `install_salt` is 32 random bytes chosen by the client
 that registers the server (see below). `blob_salt` is 32 random bytes chosen for every saved blob, so every blob has
-its own key. `KeyMaterialTest` pins these steps against libargon2 and OpenSSL.
+its own key. `KeyMaterialTest` pins these steps against libargon2 and OpenSSL. In ML-DSA-65's PKCS#8 terms, `ml_dsa_seed`
+is the seed of the private key (`3034020100300b06096086480165030403120422 8020 ‖ ml_dsa_seed`).
 
 ## HTTP protocol
 
@@ -57,14 +69,18 @@ bytes (`application/octet-stream` responses). Requests with a body larger than 4
 
 | Status | Body                                                   |
 |--------|--------------------------------------------------------|
-| 200    | `version (1 byte) ‖ install_salt (32 bytes)`           |
+| 200    | `version (1 byte, 1 or 2) ‖ install_salt (32 bytes)`   |
 | 404    | The server is not registered yet                       |
 
 Unauthenticated: the salt is not secret.
 
 ### `PUT /register`
 
-The body is `version (1 byte, = 1) ‖ install_salt (32 bytes) ‖ Ed25519 public key of auth_key (32 bytes)`.
+The body is `version (1 byte) ‖ install_salt (32 bytes) ‖ Ed25519 public key of auth_key (32 bytes)`, followed for
+version 2 by `ML-DSA-65 public key of ml_dsa_key (1952 bytes)`. Clients register version 2; the server still accepts
+version 1, as registered by clients that predate version 2. If the server answers 400 to a version 2 registration (a
+server that predates version 2), clients register version 1 instead, which a later load [upgrades](#put-upgrade) once
+the server is updated.
 
 | Status | Meaning                                                |
 |--------|--------------------------------------------------------|
@@ -77,7 +93,7 @@ The 403 is sent before the body is read. Registering deletes `shared-secret`, th
 
 ### Authentication of `/db`
 
-Requests to `/db` carry the header
+Requests to `/db` and `/upgrade` carry the header
 
 ```
 X-Auth: <timestamp> <nonce> <signature>
@@ -85,10 +101,12 @@ X-Auth: <timestamp> <nonce> <signature>
 
 - `timestamp`: the client's clock in unix milliseconds, decimal;
 - `nonce`: 16 random bytes, lowercase hex;
-- `signature`: hex of the Ed25519 signature by `auth_key` of the text
+- `signature`: for version 2, the canonical base64 (RFC 4648, with padding, 4500 characters, unused bits zero) of the Ed25519 signature by
+  `auth_key` (64 bytes) followed by the ML-DSA-65 signature by `ml_dsa_key` (3309 bytes, pure ML-DSA with an empty
+  context); for version 1, the hex of the Ed25519 signature alone. Both sign the text
 
 ```
-at.yawk.password/v1/request\n
+at.yawk.password/v<version>/request\n
 <timestamp>\n
 <nonce>\n
 <method>\n
@@ -96,21 +114,30 @@ at.yawk.password/v1/request\n
 <hex(SHA-256(body))>\n
 ```
 
-where `method` is the HTTP method (`GET`, `PUT`, and `HEAD` for a HEAD request), `path` is the request path
-(`/db`), and `body` is the request body (empty for `GET`). The text can be built with `printf` and signed with
-`openssl pkeyutl -sign -rawin`, see `nix/nixos-test.nix`.
+where `version` is the version of the server's registration (`1` or `2`), `method` is the HTTP method (`GET`, `PUT`,
+and `HEAD` for a HEAD request), `path` is the request path (`/db`), and `body` is the request body (empty for `GET`).
+The text can be built with `printf` and signed with `openssl pkeyutl -sign -rawin` (OpenSSL 3.5 or later for
+ML-DSA), see `nix/nixos-test.nix`. The version is part of the text, so a signature of one version never passes for
+one of the other. A version 2 header is about 4.5 KB; a reverse proxy in front of the server must allow request header
+lines of that size (nginx does by default, with 8 KB).
 
 There is no challenge. The server checks, in this order:
 
 1. Backoff: after 5 failed signatures in a row, all `/db` requests get 429 for 1 s, then 2 s, 4 s, ... up to one
    hour, doubling with every further failure. A valid signature resets the count. The state is kept in memory.
    (An attacker can keep the owner locked out this way; that is the price of limiting online guessing.)
-2. The header is well-formed and the server is registered, else 403.
+2. The header is well-formed, the server is registered and the signature is encoded for the registration's version
+   (and of its length), else 403. This doesn't count towards the backoff: a client that predates version 2, or one
+   that read the version before another device upgraded the registration, must not lock out the others.
 3. `|server time − timestamp| ≤ 60 s`, else 401 with a `Date` header. The client then retries once with its clock
    corrected by the difference to `Date`.
 4. The nonce was not used by an accepted request, else 403.
 5. After the body has been read, steps 1-4 again, except that the timestamp may now be up to 120 s away (the
-   upload may have been slow). Then the signature, else 403, which counts towards the backoff.
+   upload may have been slow). Then the signature (both of them, for version 2), else 403, which counts towards the
+   backoff.
+
+On a 403 for a signed request, clients read `/salt` again. If the registration has the same install salt and another
+version, it was upgraded since they read it: they sign for the new version and send the request once more.
 
 Steps 1-4 happen before the body is read. On success the nonce is remembered until the server clock is more than
 120 s past its timestamp, so every request is accepted at most once. This also holds if the server clock steps back;
@@ -134,7 +161,7 @@ would give whoever registers the server first an offline password oracle.
 
 ### `PUT /db`
 
-The body is the new encrypted blob. The server checks its header: the magic, version 1 and the registered
+The body is the new encrypted blob. The server checks its header: the magic, blob version 1 (for both protocol versions) and the registered
 `install_salt`, so that no client can store a blob that other clients can't read.
 
 | Status | Meaning                                                |
@@ -144,16 +171,51 @@ The body is the new encrypted blob. The server checks its header: the magic, ver
 | 401, 403, 429 | As for `GET /db`                                |
 | 413    | Body larger than 4 MB                                  |
 
+### `PUT /upgrade`
+
+Replaces a version 1 registration with the version 2 one of the same keys. Signed as above, with the version 1
+registration. The body is the version 2 registration, which must have the install salt and Ed25519 public key of the
+version 1 registration. From then on, requests are only accepted with both signatures; there is no way back to version
+1.
+
+| Status | Meaning                                                |
+|--------|--------------------------------------------------------|
+| 200    | Stored as the new `verifier`                           |
+| 400    | Malformed, or not of the registered salt and Ed25519 key |
+| 401, 403, 429 | As for `GET /db`                                |
+| 409    | The registration is of version 2 already. Sent before any other check, whatever the signature, and not counted towards the backoff |
+
+Clients send it on every load that finds a version 1 registration, right after the server accepted a signed
+`GET /db`. A 409 means that another device upgraded it (or that the response to our own upgrade was lost): clients then
+read `/salt` again and go on with version 2. If it fails otherwise (e.g. 404 from a server that predates version 2),
+the load goes on, and the next load tries again.
+
+Clients that predate version 2 can't read the salt of an upgraded vault ("Unsupported protocol version"). They treat
+that like an unreachable server: they open their local copy, and every save fails with 403 (not counted towards the
+backoff). They need an update.
+
+The upgrade is one-way: a server that predates version 2 refuses to start with a version 2 `verifier` ("Invalid
+registration file"). To roll the server back without resetting the vault, keep the first 65 bytes of `verifier` (and
+of `totp/verifier`) and set the first byte to 1: that is the version 1 registration of the same keys. Clients upgrade it
+again on their next load once the server is updated.
+
+Whoever can forge a version 1 signature can also upgrade the registration to keys of their own, and lock the owner out
+(who then notices). That is no worse than what such an attacker can do with version 1 anyway, which is why clients
+upgrade on the first occasion.
+
 ### Emergency web client
 
 Other `GET` paths serve the emergency web client, the static files in `server/src/main/resources/web`: `/` (or
-`/index.html`), `/app.js`, `/app.css` and `/argon2.js` (Argon2id of hash-wasm). Anything else gets 404.
+`/index.html`), `/app.js`, `/app.css`, `/argon2.js` (Argon2id of hash-wasm) and below `/noble/` the ML-DSA of
+noble-post-quantum with the files it imports from noble-hashes and noble-curves (ES modules, whose imports of other
+packages the build makes relative). Anything else gets 404.
 
 All responses of the server, the API included, carry a `Content-Security-Policy` that only allows same-origin
 scripts, styles and requests plus WebAssembly, and `Cache-Control: no-store` (`WebHeadersFilter`).
 
 The page is a read-only client: it loads as in [Client behaviour](#client-behaviour), without a local copy, and never
-registers or saves. It requests `salt` and `db` relative to its own URL, but signs the path `/db`. For the 2FA vault
+registers, upgrades or saves. It signs for the version of the server's registration, and only loads the ML-DSA module
+for version 2. It requests `salt` and `db` relative to its own URL, but signs the path `/db`. For the 2FA vault
 it requests `totp/salt` and `totp/db`, signs `/totp/db`, and computes the codes with WebCrypto's HMAC.
 
 ### Server storage
@@ -174,8 +236,8 @@ The 2FA vault holds the TOTP secrets and backup codes. It works exactly like the
 data directory (created with mode `0700` when the 2FA vault is registered), in the same layout. Registering one vault doesn't register the
 other: the first client that saves to `/totp/db` claims the 2FA vault, like the password vault.
 
-The signed path is `/totp/db`, so a request signed for one vault is never accepted by the other, even if both had the
-same key. The blob format is the same, and the server checks the header against the 2FA vault's registration.
+The signed path is `/totp/db` (and `/totp/upgrade`), so a request signed for one vault is never accepted by the other,
+even if both had the same key. Each vault is upgraded to version 2 on its own. The blob format is the same, and the server checks the header against the 2FA vault's registration.
 
 The master password doesn't open the 2FA vault, so both factors are not behind the same password. The server holds
 both encrypted vaults; each costs one Argon2id run per guess of its own password.
@@ -185,7 +247,7 @@ both encrypted vaults; each costs one Argon2id run per guess of its own password
 This is the body of `GET /db` and `PUT /db` and the content of the stored files.
 
 ```
-header     = "PWDB" ‖ version (1 byte, = 1) ‖ install_salt (32) ‖ blob_salt (32) ‖ nonce (12)
+header     = "PWDB" ‖ blob_version (1 byte, = 1) ‖ install_salt (32) ‖ blob_salt (32) ‖ nonce (12)
 payload    = 0x01 ‖ minReaderVersion (2 bytes) ‖ minWriterVersion (2 bytes) ‖ json
 plaintext  = len(payload) (4 bytes) ‖ payload ‖ zero bytes up to a multiple of 4096 bytes
 blob       = header ‖ AES-256-GCM(key = blob_key, nonce, aad = header).encrypt(plaintext)    (with the 16-byte tag)
@@ -258,8 +320,14 @@ A passkey (WebAuthn credential) in `data.passkeys`. Binary values are base64url 
 | `userHandle`      | string  | `user.id` of the relying party, 1 to 64 bytes                                   |
 | `userName`        | string  | `user.name`, may be empty                                                       |
 | `userDisplayName` | string  | `user.displayName`, may be empty                                                |
-| `privateKey`      | string  | ECDSA P-256 private scalar, 32 bytes big-endian. The public key is derived from it. |
+| `privateKey`      | string  | The private key, which also tells the algorithm (below). The public key is derived from it. |
 | `created`         | integer | Milliseconds since the epoch                                                    |
+
+`privateKey` is, for ES256, the 32-byte P-256 private scalar (big-endian), as before there were other algorithms; for
+any other algorithm, the PKCS#8 of the key (always longer than 32 bytes): for ML-DSA the seed alone (RFC 9881), for
+ES384 an EC key on the named curve P-384, for RS256 an RSA key. Clients that predate the other algorithms reject such
+a key as invalid, so they skip the passkey rather than sign with it as if it were P-256, and keep it unchanged on save.
+That is why the other algorithms need no new schema version.
 
 `passkeys` is left out of the JSON while it is empty, so that clients that predate passkeys (which reject unknown
 fields) keep opening the database until the first passkey is created. Adding a passkey with the `rpId` and
@@ -403,13 +471,22 @@ is kept as safe as the data.
 
 The apps are a WebAuthn authenticator for the passkeys of the database (`PasskeyAuthenticator`):
 
-- Algorithm ES256 (COSE -7) only; the signature is ASN.1 DER over `authenticatorData ‖ clientDataHash`.
+- A new passkey gets the strongest algorithm that the relying party accepts, in this order, whatever order the
+  relying party lists them in: ML-DSA-65 (COSE -49), ML-DSA-87 (-50), ML-DSA-44 (-48), ES384 (-35), RS256 (-257,
+  2048-bit key: webauthn-rs, e.g. in Vaultwarden, refuses any other size), ES256 (-7). 256-bit elliptic curves may be broken sooner than expected, so ES256 is only used if the
+  relying party accepts nothing else. EdDSA is not supported. Most relying parties only list ES256 and RS256, and get
+  RS256. Without `pubKeyCredParams` (or with an empty list), ES256 and RS256 are assumed, as WebAuthn says.
+- The signature is over `authenticatorData ‖ clientDataHash`: ASN.1 DER for ECDSA (deterministic, RFC 6979, with
+  SHA-256 for ES256 and SHA-384 for ES384), PKCS#1 v1.5 with SHA-256 for RS256, and pure ML-DSA with an empty context
+  (RFC 9964).
 - Attestation format `none`, AAGUID all zero.
 - `authenticatorData` = `SHA-256(rpId) ‖ flags ‖ counter (4 bytes, always 0)`, then for a registration the attested
   credential data (`AAGUID ‖ len(credentialId) (2 bytes) ‖ credentialId ‖ COSE_Key`). Flags: UP (`0x01`), UV
   (`0x04`), BE (`0x08`) and BS (`0x10`), plus AT (`0x40`) for a registration. Approving in the unlocked app counts as
   user verification.
-- The COSE_Key is the CTAP2 canonical CBOR map `{1: 2, 3: -7, -1: 1, -2: x, -3: y}`.
+- The COSE_Key is a CTAP2 canonical CBOR map: `{1: 2, 3: -7, -1: 1, -2: x, -3: y}` for ES256 (and
+  `{1: 2, 3: -35, -1: 2, ...}` with 48-byte coordinates for ES384), `{1: 3, 3: -257, -1: n, -2: e}` for RS256, and
+  `{1: 7, 3: alg, -1: pub}` (key type AKP, RFC 9964) for ML-DSA.
 
 The Android app is a credential provider (`PasskeyProviderService`), which takes and returns WebAuthn's JSON
 (`WebAuthnJson`). For a browser of the privileged list it uses the origin that the browser names, which must be the
@@ -419,7 +496,7 @@ party's Digital Asset Links, and the provider makes `clientDataJSON` itself.
 
 The desktop app is a CTAP 2.0 security key on a Linux `uhid` device (`fido/*`): CTAPHID (init, ping, wink, CBOR,
 cancel, keepalive; no U2F), and the CTAP2 commands `authenticatorMakeCredential`, `authenticatorGetAssertion` and
-`authenticatorGetInfo`. It reports `rk`, `up` and `uv` (built-in user verification) and no PIN protocol, and returns
+`authenticatorGetInfo`. It reports the algorithms in the order above, `rk`, `up` and `uv` (built-in user verification) and no PIN protocol, and returns
 one assertion: the user chooses the passkey in the app. A `getAssertion` with `up: false` (a browser checking an
 allow list) is answered from the unlocked database without asking, with neither UP nor UV set; while the database is
 locked it finds nothing.

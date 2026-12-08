@@ -3,6 +3,7 @@ package at.yawk.password;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
 import lombok.SneakyThrows;
 import org.jetbrains.annotations.Nullable;
 import lombok.experimental.UtilityClass;
@@ -11,19 +12,30 @@ import lombok.experimental.UtilityClass;
  * Wire constants of the authentication protocol, shared by client and server. See SPEC.md.
  *
  * <p>Requests to {@code /db} carry an {@value #AUTH_HEADER} header {@code <timestamp> <nonce> <signature>}: the
- * client's clock in unix milliseconds, {@value #NONCE_LENGTH} random bytes as hex, and the hex Ed25519 signature of
- * {@link #signingInput}. There is no challenge: the timestamp bounds how long a request stays valid, and the server
- * remembers the nonces of accepted requests for that long.
+ * client's clock in unix milliseconds, {@value #NONCE_LENGTH} random bytes as hex, and the signature of
+ * {@link #signingInput}: for {@link #VERSION_HYBRID} the base64 of the Ed25519 signature followed by the ML-DSA-65
+ * signature, for {@link #VERSION_ED25519} the hex of the Ed25519 signature. There is no challenge: the timestamp bounds
+ * how long a request stays valid, and the server remembers the nonces of accepted requests for that long.
  *
  * @author yawkat
  */
 @UtilityClass
 public class AuthProtocol {
     /**
-     * The only protocol version. It selects the (hardcoded) key derivation parameters and blob format, so it is the
-     * only parameter a server or a stored blob can choose.
+     * Protocol version 1: requests are signed with Ed25519 alone. Only kept for servers registered before
+     * {@link #VERSION_HYBRID}, which clients upgrade with {@code PUT /upgrade}.
      */
-    public static final int VERSION = 1;
+    public static final int VERSION_ED25519 = 1;
+    /**
+     * Protocol version 2: requests are signed with both Ed25519 and ML-DSA-65, and the server checks both. The key
+     * derivation and blob format are those of version 1. A registration has one of the two versions, which is the only
+     * parameter a server can choose; the key derivation parameters are hardcoded.
+     */
+    public static final int VERSION_HYBRID = 2;
+    /**
+     * The version of the blob format, in the blob header. Independent of the protocol version: both use this one.
+     */
+    public static final int BLOB_VERSION = 1;
 
     public static final String AUTH_HEADER = "X-Auth";
 
@@ -35,8 +47,10 @@ public class AuthProtocol {
     public static final String TOTP_VAULT_PREFIX = "/totp";
 
     public static final int SALT_LENGTH = 32;
-    public static final int PUBLIC_KEY_LENGTH = 32;
-    public static final int SIGNATURE_LENGTH = 64;
+    public static final int ED25519_PUBLIC_KEY_LENGTH = 32;
+    public static final int ED25519_SIGNATURE_LENGTH = 64;
+    public static final int ML_DSA_PUBLIC_KEY_LENGTH = 1952;
+    public static final int ML_DSA_SIGNATURE_LENGTH = 3309;
     public static final int NONCE_LENGTH = 16;
 
     /**
@@ -44,9 +58,76 @@ public class AuthProtocol {
      */
     public static final int SALT_RESPONSE_LENGTH = 1 + SALT_LENGTH;
     /**
-     * {@code PUT /register} body: version byte, install salt, Ed25519 public key.
+     * Offset of the Ed25519 public key in a registration, after the version byte and the install salt. In a
+     * {@link #VERSION_HYBRID} registration, the ML-DSA-65 public key follows.
      */
-    public static final int REGISTRATION_LENGTH = 1 + SALT_LENGTH + PUBLIC_KEY_LENGTH;
+    public static final int REGISTRATION_ED25519_OFFSET = 1 + SALT_LENGTH;
+    public static final int REGISTRATION_ML_DSA_OFFSET = REGISTRATION_ED25519_OFFSET + ED25519_PUBLIC_KEY_LENGTH;
+
+    /**
+     * Length of the {@code PUT /register} body of a protocol version: version byte, install salt, Ed25519 public key,
+     * and for {@link #VERSION_HYBRID} the ML-DSA-65 public key.
+     *
+     * @return {@code -1} for an unknown version
+     */
+    public static int registrationLength(int version) {
+        return switch (version) {
+            case VERSION_ED25519 -> REGISTRATION_ML_DSA_OFFSET;
+            case VERSION_HYBRID -> REGISTRATION_ML_DSA_OFFSET + ML_DSA_PUBLIC_KEY_LENGTH;
+            default -> -1;
+        };
+    }
+
+    /**
+     * Length of the request signature of a protocol version: the Ed25519 signature, and for {@link #VERSION_HYBRID} the
+     * ML-DSA-65 signature after it.
+     *
+     * @return {@code -1} for an unknown version
+     */
+    public static int signatureLength(int version) {
+        return switch (version) {
+            case VERSION_ED25519 -> ED25519_SIGNATURE_LENGTH;
+            case VERSION_HYBRID -> ED25519_SIGNATURE_LENGTH + ML_DSA_SIGNATURE_LENGTH;
+            default -> -1;
+        };
+    }
+
+    /**
+     * The signature in the {@value #AUTH_HEADER} header: hex for {@link #VERSION_ED25519}, base64 (with padding) for
+     * {@link #VERSION_HYBRID}, which keeps the header short enough for the 8 KiB header limit of common proxies.
+     */
+    public static String encodeSignature(int version, byte[] signature) {
+        return version == VERSION_ED25519 ?
+                PlatformDependent.printHexBinary(signature) : Base64.getEncoder().encodeToString(signature);
+    }
+
+    /**
+     * Reverse of {@link #encodeSignature}, checking the length.
+     *
+     * @return {@code null} if the signature is malformed
+     */
+    @Nullable
+    public static byte[] decodeSignature(int version, String encoded) {
+        byte[] signature;
+        if (version == VERSION_ED25519) {
+            signature = parseHex(encoded);
+        } else {
+            if (encoded.length() != (signatureLength(version) + 2) / 3 * 4) {
+                return null;
+            }
+            try {
+                signature = Base64.getDecoder().decode(encoded);
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+            // The decoder ignores the unused bits of the last character, so without this, one signature would have
+            // several encodings
+            if (!Base64.getEncoder().encodeToString(signature).equals(encoded)) {
+                return null;
+            }
+        }
+        return signature != null && signature.length == signatureLength(version) ? signature : null;
+    }
 
     /**
      * How far the request timestamp may be from the server clock.
@@ -65,14 +146,19 @@ public class AuthProtocol {
     public static final int BLOB_INSTALL_SALT_OFFSET = BLOB_MAGIC.length + 1;
 
     /**
-     * The message that the {@value #AUTH_HEADER} signature covers. It is text, so that it can be built with shell
-     * tools; none of the fields can contain a newline.
+     * The message that the {@value #AUTH_HEADER} signature covers (both signatures, for {@link #VERSION_HYBRID}). It is
+     * text, so that it can be built with shell tools; none of the fields can contain a newline.
      */
-    public static byte[] signingInput(long timestampMillis, String nonceHex, String method, String path, byte[] body) {
+    public static byte[] signingInput(int version, long timestampMillis, String nonceHex, String method, String path,
+                                      byte[] body) {
         if (method.indexOf('\n') >= 0 || path.indexOf('\n') >= 0) {
             throw new IllegalArgumentException("Newline in method or path");
         }
-        return ("at.yawk.password/v1/request\n" +
+        if (version != VERSION_ED25519 && version != VERSION_HYBRID) {
+            throw new IllegalArgumentException("Unknown version");
+        }
+        // the version is signed, so a signature of one version can't pass for one of the other
+        return ("at.yawk.password/v" + version + "/request\n" +
                 timestampMillis + "\n" +
                 nonceHex + "\n" +
                 method + "\n" +

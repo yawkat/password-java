@@ -59,7 +59,7 @@ public class VerifyBeforeSaveTest {
                     body = remoteDb;
                 } else {
                     body = new byte[AuthProtocol.SALT_RESPONSE_LENGTH];
-                    body[0] = AuthProtocol.VERSION;
+                    body[0] = AuthProtocol.VERSION_HYBRID;
                     System.arraycopy(SALT, 0, body, 1, SALT.length);
                 }
                 exchange.sendResponseHeaders(200, body.length);
