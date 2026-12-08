@@ -32,7 +32,7 @@ public class WebAuthnJsonTest {
         Assert.assertEquals(options.getUserName(), "alice");
         Assert.assertEquals(options.getUserDisplayName(), "Alice");
         Assert.assertEquals(options.getChallenge(), new byte[]{4, 5, 6});
-        Assert.assertTrue(options.isEs256());
+        Assert.assertEquals(options.getAlgorithm(), PasskeyAuthenticator.Algorithm.ES256);
         Assert.assertEquals(options.getExcludeCredentials().size(), 1);
         Assert.assertEquals(options.getExcludeCredentials().get(0), new byte[]{7, 8, 9});
     }
@@ -45,18 +45,27 @@ public class WebAuthnJsonTest {
                 "example.com");
         Assert.assertEquals(options.getRpId(), "example.com");
         Assert.assertEquals(options.getUserName(), "");
-        Assert.assertFalse(options.isEs256());
+        Assert.assertEquals(options.getAlgorithm(), PasskeyAuthenticator.Algorithm.RS256);
         Assert.assertTrue(options.getExcludeCredentials().isEmpty());
     }
 
     @Test
     public void testParseCreationOptionsDefaultAlgorithms() {
-        // no pubKeyCredParams, or an empty list, mean ES256 and RS256
-        Assert.assertTrue(WebAuthnJson.parseCreationOptions(
-                "{\"rp\":{},\"user\":{\"id\":\"AQ\"},\"challenge\":\"AA\"}", "example.com").isEs256());
-        Assert.assertTrue(WebAuthnJson.parseCreationOptions(
+        // no pubKeyCredParams, or an empty list, mean ES256 and RS256, of which we take RS256
+        Assert.assertEquals(WebAuthnJson.parseCreationOptions(
+                "{\"rp\":{},\"user\":{\"id\":\"AQ\"},\"challenge\":\"AA\"}", "example.com").getAlgorithm(),
+                PasskeyAuthenticator.Algorithm.RS256);
+        Assert.assertEquals(WebAuthnJson.parseCreationOptions(
                 "{\"rp\":{},\"user\":{\"id\":\"AQ\"},\"challenge\":\"AA\",\"pubKeyCredParams\":[]}",
-                "example.com").isEs256());
+                "example.com").getAlgorithm(), PasskeyAuthenticator.Algorithm.RS256);
+        // the strongest, whatever the order; none for EdDSA alone
+        Assert.assertEquals(WebAuthnJson.parseCreationOptions(
+                "{\"rp\":{},\"user\":{\"id\":\"AQ\"},\"challenge\":\"AA\",\"pubKeyCredParams\":[" +
+                "{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-49}]}",
+                "example.com").getAlgorithm(), PasskeyAuthenticator.Algorithm.ML_DSA_65);
+        Assert.assertNull(WebAuthnJson.parseCreationOptions(
+                "{\"rp\":{},\"user\":{\"id\":\"AQ\"},\"challenge\":\"AA\",\"pubKeyCredParams\":[" +
+                "{\"type\":\"public-key\",\"alg\":-8}]}", "example.com").getAlgorithm());
     }
 
     @Test

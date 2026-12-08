@@ -26,7 +26,8 @@ import java.time.format.DateTimeFormatter;
  * @author yawkat
  */
 @ServerFilter(patterns = {
-        "/db", "/db/", AuthProtocol.TOTP_VAULT_PREFIX + "/db", AuthProtocol.TOTP_VAULT_PREFIX + "/db/"
+        "/db", "/db/", AuthProtocol.TOTP_VAULT_PREFIX + "/db", AuthProtocol.TOTP_VAULT_PREFIX + "/db/",
+        "/upgrade", "/upgrade/", AuthProtocol.TOTP_VAULT_PREFIX + "/upgrade", AuthProtocol.TOTP_VAULT_PREFIX + "/upgrade/"
 })
 @SignatureFilter.Required
 class SignatureFilter extends RouteAnnotationFilter {
@@ -45,6 +46,11 @@ class SignatureFilter extends RouteAnnotationFilter {
         DatabaseState.AuthHeader header =
                 DatabaseState.parseAuthHeader(request.getHeaders().get(AuthProtocol.AUTH_HEADER));
         DatabaseState state = vaults.forPath(request.getPath());
+        if (request.getPath().matches(".*/upgrade/?") && state.isUpgraded()) {
+            // Nothing to upgrade, whatever the signature. A client that read the version before another device
+            // upgraded signs with version 1, which would otherwise get a 403. /salt tells the version anyway.
+            return HttpResponse.status(HttpStatus.CONFLICT);
+        }
         HttpResponse<?> rejection = rejection(state, state.preCheck(header));
         if (rejection == null) {
             request.setAttribute(HEADER_ATTRIBUTE, header);

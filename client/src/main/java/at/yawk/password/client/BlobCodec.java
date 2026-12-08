@@ -66,7 +66,7 @@ class BlobCodec {
     static byte[] encryptPayload(KeyMaterial keys, byte[] payload) throws Exception {
         ByteBuffer header = ByteBuffer.allocate(AuthProtocol.BLOB_HEADER_LENGTH);
         header.put(AuthProtocol.BLOB_MAGIC);
-        header.put((byte) AuthProtocol.VERSION);
+        header.put((byte) AuthProtocol.BLOB_VERSION);
         header.put(keys.getInstallSalt());
         byte[] blobSalt = HashUtil.generateRandomBytes(AuthProtocol.BLOB_SALT_LENGTH);
         header.put(blobSalt);
@@ -115,7 +115,7 @@ class BlobCodec {
         if (installSalt == null || blob.length < AuthProtocol.BLOB_HEADER_LENGTH + TAG_BITS / 8) {
             throw new Exception("Invalid database: bad header");
         }
-        if (blob[AuthProtocol.BLOB_MAGIC.length] != AuthProtocol.VERSION) {
+        if (blob[AuthProtocol.BLOB_MAGIC.length] != AuthProtocol.BLOB_VERSION) {
             throw new Exception("Invalid database: unsupported version " + blob[AuthProtocol.BLOB_MAGIC.length]);
         }
         if (!keys.hasInstallSalt(installSalt)) {

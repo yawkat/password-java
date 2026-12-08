@@ -54,6 +54,16 @@ public class DatabaseState {
      * DER prefix of an X.509 Ed25519 public key, followed by the 32 raw key bytes.
      */
     private static final byte[] ED25519_X509_PREFIX = HexFormat.of().parseHex("302a300506032b6570032100");
+    /**
+     * DER prefix of an X.509 ML-DSA-65 public key, followed by the 1952 raw key bytes.
+     */
+    private static final byte[] ML_DSA_65_X509_PREFIX =
+            HexFormat.of().parseHex("308207b2300b0609608648016503040312038207a100");
+    /**
+     * Longest signature in a well-formed {@link AuthProtocol#AUTH_HEADER} header: base64 of the hybrid signature.
+     */
+    private static final int MAX_ENCODED_SIGNATURE_LENGTH =
+            (AuthProtocol.signatureLength(AuthProtocol.VERSION_HYBRID) + 2) / 3 * 4;
 
     private static final Logger log = LoggerFactory.getLogger(DatabaseState.class);
 
@@ -63,10 +73,8 @@ public class DatabaseState {
     private final File directory;
     private final NonceMemory nonces = new NonceMemory(MAX_REMEMBERED_NONCES, MAX_REQUEST_AGE_MILLIS);
     /**
-     * The registration file, which never changes once written. The operator resets a server while it is stopped.
-     */
-    /**
-     * The registration ({@link AuthProtocol#REGISTRATION_LENGTH} bytes), or {@code null} if there is none.
+     * The registration ({@link AuthProtocol#registrationLength} bytes of its version), or {@code null} if there is
+     * none. Written once, then only replaced by {@link #upgrade}. The operator resets a server while it is stopped.
      */
     @Nullable private volatile byte[] registration;
     LongSupplier clock = System::currentTimeMillis;
@@ -136,6 +144,14 @@ public class DatabaseState {
     }
 
     /**
+     * Whether the registration is of {@link AuthProtocol#VERSION_HYBRID}, so that {@link #upgrade} has nothing to do.
+     */
+    boolean isUpgraded() {
+        byte[] registration = this.registration;
+        return registration != null && registration[0] == AuthProtocol.VERSION_HYBRID;
+    }
+
+    /**
      * @return The {@code GET /salt} response, or {@code null} if there is no registration.
      */
     @Nullable
@@ -170,27 +186,65 @@ public class DatabaseState {
      * @throws IllegalArgumentException if the registration is malformed
      */
     private static void checkRegistration(byte[] registration) {
-        if (registration.length != AuthProtocol.REGISTRATION_LENGTH || registration[0] != AuthProtocol.VERSION) {
+        if (registration.length == 0 ||
+            registration.length != AuthProtocol.registrationLength(registration[0])) {
             throw new IllegalArgumentException("Malformed registration");
         }
         try {
-            publicKey(registration);
+            ed25519PublicKey(registration);
+            if (registration[0] == AuthProtocol.VERSION_HYBRID) {
+                mlDsaPublicKey(registration);
+            }
         } catch (GeneralSecurityException e) {
             throw new IllegalArgumentException("Malformed public key", e);
         }
     }
 
-    private static PublicKey publicKey(byte[] registration) throws GeneralSecurityException {
-        byte[] encoded = Arrays.copyOf(ED25519_X509_PREFIX, ED25519_X509_PREFIX.length + AuthProtocol.PUBLIC_KEY_LENGTH);
-        System.arraycopy(registration, 1 + AuthProtocol.SALT_LENGTH, encoded, ED25519_X509_PREFIX.length,
-                         AuthProtocol.PUBLIC_KEY_LENGTH);
-        return KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(encoded));
+    private static PublicKey ed25519PublicKey(byte[] registration) throws GeneralSecurityException {
+        return publicKey("Ed25519", ED25519_X509_PREFIX, registration, AuthProtocol.REGISTRATION_ED25519_OFFSET,
+                         AuthProtocol.ED25519_PUBLIC_KEY_LENGTH);
+    }
+
+    private static PublicKey mlDsaPublicKey(byte[] registration) throws GeneralSecurityException {
+        return publicKey("ML-DSA", ML_DSA_65_X509_PREFIX, registration, AuthProtocol.REGISTRATION_ML_DSA_OFFSET,
+                         AuthProtocol.ML_DSA_PUBLIC_KEY_LENGTH);
+    }
+
+    private static PublicKey publicKey(String algorithm, byte[] x509Prefix, byte[] registration, int offset,
+                                       int length) throws GeneralSecurityException {
+        byte[] encoded = Arrays.copyOf(x509Prefix, x509Prefix.length + length);
+        System.arraycopy(registration, offset, encoded, x509Prefix.length, length);
+        return KeyFactory.getInstance(algorithm).generatePublic(new X509EncodedKeySpec(encoded));
+    }
+
+    /**
+     * Replace a {@link AuthProtocol#VERSION_ED25519} registration with the {@link AuthProtocol#VERSION_HYBRID} one of
+     * the same install salt and Ed25519 key, for a request whose signature (of the old version) the caller verified.
+     * Requests are then only accepted with both signatures.
+     *
+     * @return {@code false} if the vault has no registration of version 1 (any more), in which case nothing changes
+     * @throws IllegalArgumentException if the new registration is malformed, or of another salt or Ed25519 key
+     */
+    synchronized boolean upgrade(byte[] upgraded) throws IOException {
+        checkRegistration(upgraded);
+        byte[] registration = this.registration;
+        if (registration == null || registration[0] != AuthProtocol.VERSION_ED25519) {
+            return false;
+        }
+        if (upgraded[0] != AuthProtocol.VERSION_HYBRID ||
+            !Arrays.equals(registration, 1, registration.length, upgraded, 1, registration.length)) {
+            throw new IllegalArgumentException("Not an upgrade of the registration");
+        }
+        registrationStorageProvider.save(upgraded);
+        this.registration = upgraded.clone();
+        log.info("Upgraded the registration of {} to Ed25519 + ML-DSA-65", directory);
+        return true;
     }
 
     /**
      * The parsed {@link AuthProtocol#AUTH_HEADER} header.
      */
-    record AuthHeader(long timestamp, String nonceHex, byte[] signature) {
+    record AuthHeader(long timestamp, String nonceHex, String signature) {
     }
 
     /**
@@ -205,17 +259,16 @@ public class DatabaseState {
         if (parts.length != 3 ||
             parts[0].isEmpty() || parts[0].length() > 19 || !parts[0].chars().allMatch(c -> c >= '0' && c <= '9') ||
             parts[1].length() != AuthProtocol.NONCE_LENGTH * 2 ||
-            parts[2].length() != AuthProtocol.SIGNATURE_LENGTH * 2) {
+            parts[2].isEmpty() || parts[2].length() > MAX_ENCODED_SIGNATURE_LENGTH) {
             return null;
         }
-        byte[] signature = AuthProtocol.parseHex(parts[2]);
         // the nonce must be lowercase, as signed: a change of case must not make a replay look new
-        if (AuthProtocol.parseHex(parts[1]) == null || !parts[1].equals(parts[1].toLowerCase(Locale.ROOT)) ||
-            signature == null) {
+        if (AuthProtocol.parseHex(parts[1]) == null || !parts[1].equals(parts[1].toLowerCase(Locale.ROOT))) {
             return null;
         }
+        // The signature is decoded once the version of the registration is known, see verify
         try {
-            return new AuthHeader(Long.parseLong(parts[0]), parts[1], signature);
+            return new AuthHeader(Long.parseLong(parts[0]), parts[1], parts[2]);
         } catch (NumberFormatException e) {
             return null;
         }
@@ -249,7 +302,14 @@ public class DatabaseState {
         if (clock.getAsLong() < blockedUntil) {
             return Verdict.BACKOFF;
         }
-        if (header == null || !isRegistered()) {
+        byte[] registration = this.registration;
+        if (header == null || registration == null) {
+            return Verdict.FORBIDDEN;
+        }
+        if (AuthProtocol.decodeSignature(registration[0], header.signature()) == null) {
+            // Not a signature of the registration's version, e.g. from a client that predates version 2, or one that
+            // read the version before another device upgraded the registration. Not counted as a failed signature,
+            // so that an outdated device can't lock out the others.
             return Verdict.FORBIDDEN;
         }
         if (Math.abs(clock.getAsLong() - header.timestamp()) > maxSkew) {
@@ -272,15 +332,27 @@ public class DatabaseState {
             return verdict;
         }
         byte[] registration = this.registration;
+        int version = registration[0];
         boolean valid;
-        try {
-            Signature signature = Signature.getInstance("Ed25519");
-            signature.initVerify(publicKey(registration));
-            signature.update(AuthProtocol.signingInput(header.timestamp(), header.nonceHex(), method, path, body));
-            valid = signature.verify(header.signature());
-        } catch (GeneralSecurityException e) {
-            log.warn("Could not verify the request signature", e);
+        // well-formed for this version, see check
+        byte[] signature = AuthProtocol.decodeSignature(version, header.signature());
+        if (signature == null) {
             valid = false;
+        } else {
+            byte[] input = AuthProtocol.signingInput(version, header.timestamp(), header.nonceHex(), method, path, body);
+            try {
+                // both must be valid: either alone may be broken
+                valid = verify("Ed25519", ed25519PublicKey(registration), input,
+                               Arrays.copyOf(signature, AuthProtocol.ED25519_SIGNATURE_LENGTH));
+                if (version == AuthProtocol.VERSION_HYBRID) {
+                    valid &= verify("ML-DSA", mlDsaPublicKey(registration), input,
+                                    Arrays.copyOfRange(signature, AuthProtocol.ED25519_SIGNATURE_LENGTH,
+                                                       signature.length));
+                }
+            } catch (GeneralSecurityException e) {
+                log.warn("Could not verify the request signature", e);
+                valid = false;
+            }
         }
         if (valid) {
             nonces.add(header.nonceHex(), header.timestamp(), clock.getAsLong());
@@ -298,6 +370,14 @@ public class DatabaseState {
         return valid ? Verdict.OK : Verdict.FORBIDDEN;
     }
 
+    private static boolean verify(String algorithm, PublicKey key, byte[] input, byte[] signature)
+            throws GeneralSecurityException {
+        Signature verifier = Signature.getInstance(algorithm);
+        verifier.initVerify(key);
+        verifier.update(input);
+        return verifier.verify(signature);
+    }
+
     /**
      * Check that an uploaded database has a header of the current format and our install salt, so that a buggy
      * client can't replace the database with something no client can read.
@@ -309,7 +389,7 @@ public class DatabaseState {
         }
         return Arrays.equals(db, 0, AuthProtocol.BLOB_MAGIC.length, AuthProtocol.BLOB_MAGIC, 0,
                              AuthProtocol.BLOB_MAGIC.length) &&
-               db[AuthProtocol.BLOB_MAGIC.length] == AuthProtocol.VERSION &&
+               db[AuthProtocol.BLOB_MAGIC.length] == AuthProtocol.BLOB_VERSION &&
                Arrays.equals(db, AuthProtocol.BLOB_INSTALL_SALT_OFFSET,
                              AuthProtocol.BLOB_INSTALL_SALT_OFFSET + AuthProtocol.SALT_LENGTH,
                              registration, 1, 1 + AuthProtocol.SALT_LENGTH);

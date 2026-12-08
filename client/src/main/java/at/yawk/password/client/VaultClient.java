@@ -98,6 +98,23 @@ public class VaultClient<T> {
                                  OtpBlob.VERSIONS);
     }
 
+    /**
+     * Upgrade a registration of {@link AuthProtocol#VERSION_ED25519} to {@link AuthProtocol#VERSION_HYBRID}, once the
+     * server has accepted our keys. Ed25519 alone may be broken sooner than expected, so this happens on the first
+     * load that can. A failure is only logged: the vault still works, and the next load tries again.
+     */
+    private void upgradeRegistration(KeyMaterial keys) {
+        if (!databaseClient.needsUpgrade()) {
+            return;
+        }
+        try {
+            databaseClient.upgrade(keys);
+            log.info("Upgraded the registration to Ed25519 + ML-DSA-65");
+        } catch (IOException e) {
+            log.warn("Could not upgrade the registration to Ed25519 + ML-DSA-65", e);
+        }
+    }
+
     public ClientValue<T> load() throws Exception {
         loaded = false;
         readOnly = false;
@@ -144,6 +161,7 @@ public class VaultClient<T> {
                     remote = null;
                 }
                 keysAccepted = true;
+                upgradeRegistration(serverKeys);
             }
         } catch (IOException e) {
             log.info("Could not get db from remote, trying local", e);

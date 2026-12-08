@@ -1,5 +1,6 @@
 package at.yawk.password.client;
 
+import at.yawk.password.AuthProtocol;
 import at.yawk.password.MemoryStorageProvider;
 import at.yawk.password.model.DecryptedBlob;
 import at.yawk.password.model.PasswordBlob;
@@ -57,6 +58,99 @@ public class ProtocolTest {
         client.save(data("a"));
         Assert.assertTrue(registered());
         Assert.assertTrue(Files.exists(server.getDataDirectory().resolve("verifier")));
+    }
+
+    private void registerVersion1(byte[] salt) throws Exception {
+        byte[] registration = KeyMaterial.derive(PASSWORD, salt).registration(AuthProtocol.VERSION_ED25519);
+        java.net.http.HttpResponse<Void> response = java.net.http.HttpClient.newHttpClient().send(
+                java.net.http.HttpRequest.newBuilder(java.net.URI.create(server.getUrl() + "/register"))
+                        .PUT(java.net.http.HttpRequest.BodyPublishers.ofByteArray(registration)).build(),
+                java.net.http.HttpResponse.BodyHandlers.discarding());
+        Assert.assertEquals(response.statusCode(), 200);
+    }
+
+    /**
+     * A client that read version 1 before another device upgraded the registration notices on the 403, and signs
+     * with version 2 from then on. Its own upgrade then finds nothing to do.
+     */
+    @Test
+    public void testUpgradedByAnotherDevice() throws Exception {
+        byte[] salt = at.yawk.password.HashUtil.generateRandomBytes(32);
+        registerVersion1(salt);
+        KeyMaterial keys = KeyMaterial.derive(PASSWORD, salt);
+        DatabaseClient stale = new DatabaseClient(server.getUrl());
+        Assert.assertEquals(stale.getInstallSalt(), salt);
+        Assert.assertTrue(stale.needsUpgrade());
+        DatabaseClient staleUpgrader = new DatabaseClient(server.getUrl());
+        staleUpgrader.getInstallSalt();
+
+        client(new MemoryStorageProvider(), PASSWORD).load();
+        Assert.assertEquals(Files.readAllBytes(server.getDataDirectory().resolve("verifier"))[0], 2);
+
+        // 404 (no database yet) rather than 403: the request was signed again with version 2
+        Assert.assertThrows(java.io.FileNotFoundException.class, () -> stale.getDatabase(keys));
+        Assert.assertFalse(stale.needsUpgrade());
+        // 409, then nothing to do
+        staleUpgrader.upgrade(keys);
+        Assert.assertFalse(staleUpgrader.needsUpgrade());
+        // none of this counted as a failed signature
+        PasswordClient client = client(new MemoryStorageProvider(), PASSWORD);
+        client.load();
+        client.save(data("a"));
+    }
+
+    /**
+     * A server that predates version 2 refuses its registration with 400: then register version 1.
+     */
+    @Test
+    public void testRegisterOnOldServer() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<byte[]> registered = new java.util.concurrent.atomic.AtomicReference<>();
+        com.sun.net.httpserver.HttpServer old =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        old.createContext("/register", exchange -> {
+            byte[] body = exchange.getRequestBody().readAllBytes();
+            boolean ok = body.length == 65 && body[0] == 1;
+            if (ok) {
+                registered.set(body);
+            }
+            exchange.sendResponseHeaders(ok ? 200 : 400, -1);
+            exchange.close();
+        });
+        old.start();
+        try {
+            byte[] salt = at.yawk.password.HashUtil.generateRandomBytes(32);
+            KeyMaterial keys = KeyMaterial.derive(PASSWORD, salt);
+            DatabaseClient client = new DatabaseClient("http://127.0.0.1:" + old.getAddress().getPort());
+            client.register(keys);
+            Assert.assertEquals(registered.get(), keys.registration(AuthProtocol.VERSION_ED25519));
+            Assert.assertTrue(client.needsUpgrade());
+        } finally {
+            old.stop(0);
+        }
+    }
+
+    /**
+     * A server registered with Ed25519 alone (protocol version 1) is upgraded to Ed25519 + ML-DSA-65 by the first
+     * load, and works as before.
+     */
+    @Test
+    public void testUpgrade() throws Exception {
+        byte[] salt = at.yawk.password.HashUtil.generateRandomBytes(32);
+        registerVersion1(salt);
+        Assert.assertEquals(Files.readAllBytes(server.getDataDirectory().resolve("verifier"))[0], 1);
+        // a signed request without asking for the version first (a save after a load that didn't reach the server) is
+        // signed for the server's version: 404, not 403
+        Assert.assertThrows(java.io.FileNotFoundException.class,
+                            () -> new DatabaseClient(server.getUrl()).getDatabase(KeyMaterial.derive(PASSWORD, salt)));
+
+        PasswordClient client = client(new MemoryStorageProvider(), PASSWORD);
+        ClientValue<PasswordBlob> loaded = client.load();
+        Assert.assertNull(loaded.getValue());
+        byte[] upgraded = Files.readAllBytes(server.getDataDirectory().resolve("verifier"));
+        Assert.assertEquals(upgraded, KeyMaterial.derive(PASSWORD, salt).registration(AuthProtocol.VERSION_HYBRID));
+
+        client.save(data("a"));
+        Assert.assertEquals(client(new MemoryStorageProvider(), PASSWORD).load().getValue(), data("a"));
     }
 
     @Test

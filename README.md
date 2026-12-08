@@ -126,6 +126,25 @@ Once it is created again (unlock it with the backup password on a trusted device
 it with a fingerprint are locked out, e.g. a lost phone: they need the vault's password again. Until then, they still
 open their local copy read-only, so after losing a phone, create the vault again right away.
 
+### Post-quantum signatures (protocol version 2)
+
+Clients sign their requests with both Ed25519 and ML-DSA-65, and the server checks both (see SPEC.md). A server
+registered by an older client (Ed25519 alone) is upgraded the next time a current client unlocks each vault.
+
+**Update the server first, then every app.** Apps of this version still work with an older server (they register
+Ed25519 alone there and upgrade later), but once a vault is upgraded, older apps can't reach it: they open their local
+copy as if the server were unreachable, and can't save. The emergency web client works with both versions.
+
+The upgrade is one-way. A server older than this version refuses to start with an upgraded `verifier` ("Invalid
+registration file"); don't delete it, which would reset the vault. To roll the server back, cut `verifier` (and
+`totp/verifier`) to its first 65 bytes and set the first byte to 1, e.g.
+`{ printf '\x01'; head -c 65 verifier | tail -c 64; } > verifier.v1 && mv verifier.v1 verifier`, with the server
+stopped. Current apps upgrade it again once the server is updated.
+
+Requests are now about 4.5 KB of headers larger. nginx's default limit (8 KB per header line) is enough; a reverse
+proxy with a lower limit needs raising. The proxy's TLS should use a post-quantum key exchange (X25519MLKEM768) as
+well. The database is encrypted by the client either way, but TLS is what keeps the rest of the traffic private.
+
 ### Migrating from the old protocol
 
 Servers and clients of the old protocol (shared secret, `/challenge`) don't work with the new ones. To migrate:
@@ -279,8 +298,13 @@ read the server copy says so and stops, instead of falling back.)
 
 Using a passkey always needs the unlocked database: the app asks before creating a passkey or signing in, and
 approving there counts as verifying the user (the site sees "user verified"). A site can only use its own passkeys:
-browsers check the website, and the Android app checks that an app is one the website names (below). Passkeys are
-ES256 keys without attestation; a site that wants a certain make of security key, or another algorithm, refuses them.
+browsers check the website, and the Android app checks that an app is one the website names (below). Passkeys have no
+attestation, so a site that wants a certain make of security key refuses them. A new passkey gets the strongest
+algorithm the site accepts: ML-DSA if the site lists it, else ES384 or RSA (2048-bit, the only size some sites
+accept), and ES256 (P-256) only if the site accepts nothing else, since 256-bit elliptic curves may be weaker than
+thought. Most sites list ES256 and RSA, and get RSA. Passkeys made before keep their ES256 key. To replace one, delete
+it in the app first (sites refuse a new passkey from an authenticator that still holds the old one), then add a new
+passkey at the site, then delete the old one there. Older app versions skip passkeys of other algorithms (they can't use them, but keep them).
 The signature counter is always 0, as for any synced passkey.
 
 ### Android

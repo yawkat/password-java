@@ -1,6 +1,7 @@
 package at.yawk.password.passkey;
 
 import at.yawk.password.model.Passkey;
+import at.yawk.password.passkey.PasskeyAuthenticator.Algorithm;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -38,9 +39,10 @@ public final class WebAuthnJson {
         String userDisplayName;
         byte[] challenge;
         /**
-         * Whether the relying party accepts ES256, the only algorithm we can create.
+         * The strongest algorithm that the relying party accepts (see {@link Algorithm#choose}),
+         * or {@code null} if it accepts none that we support.
          */
-        boolean es256;
+        @Nullable Algorithm algorithm;
         List<byte[]> excludeCredentials;
     }
 
@@ -71,12 +73,15 @@ public final class WebAuthnJson {
         JsonNode user = root.path("user");
         JsonNode params = root.path("pubKeyCredParams");
         // no parameters mean the defaults, ES256 and RS256
-        boolean es256 = params.isEmpty();
+        List<Long> algorithms = new ArrayList<>();
+        if (params.isEmpty()) {
+            algorithms.add(Algorithm.ES256.cose);
+            algorithms.add(Algorithm.RS256.cose);
+        }
         for (JsonNode param : params) {
             if (param.path("type").asText("public-key").equals("public-key") &&
-                param.path("alg").canConvertToLong() &&
-                param.path("alg").asLong() == PasskeyAuthenticator.COSE_ES256) {
-                es256 = true;
+                param.path("alg").canConvertToLong()) {
+                algorithms.add(param.path("alg").asLong());
             }
         }
         return new CreationOptions(
@@ -85,7 +90,7 @@ public final class WebAuthnJson {
                 user.path("name").asText(""),
                 user.path("displayName").asText(""),
                 requiredBytes(root, "challenge"),
-                es256,
+                Algorithm.choose(algorithms),
                 credentialIds(root.path("excludeCredentials"))
         );
     }
@@ -169,7 +174,7 @@ public final class WebAuthnJson {
         transports.add("internal");
         transports.add("hybrid");
         response.put("authenticatorData", PasskeyAuthenticator.base64Url(authData));
-        response.put("publicKeyAlgorithm", PasskeyAuthenticator.COSE_ES256);
+        response.put("publicKeyAlgorithm", PasskeyAuthenticator.algorithm(passkey).cose);
         response.put("publicKey", PasskeyAuthenticator.base64Url(PasskeyAuthenticator.spkiPublicKey(passkey)));
         ObjectNode root = credential(passkey);
         root.set("response", response);

@@ -3,7 +3,11 @@
 "use strict";
 
 (() => {
-    const VERSION = 1;
+    // protocol versions (AuthProtocol.java): Ed25519 alone, or Ed25519 and ML-DSA-65. This page never upgrades a
+    // registration, it signs for the version the server has.
+    const VERSION_ED25519 = 1;
+    const VERSION_HYBRID = 2;
+    const BLOB_VERSION = 1;
     // fixed by the protocol version, never read from the server (KeyMaterial.java)
     const ARGON2 = {memorySize: 64 * 1024, iterations: 4, parallelism: 4, hashLength: 32};
     const SALT_LENGTH = 32;
@@ -74,7 +78,20 @@
         return new Uint8Array(bits);
     }
 
-    async function deriveKeys(password, installSalt) {
+    // ML-DSA-65 of noble-post-quantum (web/noble), only loaded for a registration of VERSION_HYBRID
+    async function mlDsa65() {
+        try {
+            return (await import("./noble/post-quantum/ml-dsa.js")).ml_dsa65;
+        } catch (e) {
+            throw new Error("Could not load ML-DSA, try a current Firefox, Chrome or Safari");
+        }
+    }
+
+    function toBase64(bytes) {
+        return btoa(Array.from(bytes, b => String.fromCharCode(b)).join(""));
+    }
+
+    async function deriveKeys(password, installSalt, version) {
         const passwordBytes = encoder.encode(password);
         let root;
         try {
@@ -82,31 +99,63 @@
         } finally {
             passwordBytes.fill(0);
         }
+        return deriveAuthKeys(root, installSalt, version);
+    }
+
+    // The signing keys of a protocol version, from the root key. Wipes the root key if that fails.
+    async function deriveAuthKeys(root, installSalt, version) {
         const seed = await hkdf(root, new Uint8Array(0), "at.yawk.password/v1/auth");
         const pkcs8 = concat(ED25519_PKCS8_PREFIX, seed);
         seed.fill(0);
+        let authKey;
         try {
-            const authKey = await crypto.subtle.importKey("pkcs8", pkcs8, {name: "Ed25519"}, false, ["sign"]);
-            return {installSalt, root, authKey};
+            authKey = await crypto.subtle.importKey("pkcs8", pkcs8, {name: "Ed25519"}, false, ["sign"]);
         } catch (e) {
             root.fill(0);
             throw new Error("This browser does not support Ed25519 signatures, try a current Firefox, Chrome or Safari");
         } finally {
             pkcs8.fill(0);
         }
+        let mlDsaKey = null;
+        if (version === VERSION_HYBRID) {
+            const mlDsaSeed = await hkdf(root, new Uint8Array(0), "at.yawk.password/v2/auth-ml-dsa-65");
+            try {
+                mlDsaKey = (await mlDsa65()).keygen(mlDsaSeed).secretKey;
+            } catch (e) {
+                root.fill(0);
+                throw e;
+            } finally {
+                mlDsaSeed.fill(0);
+            }
+        }
+        return {installSalt, version, root, authKey, mlDsaKey};
     }
 
     function wipeKeys(keys) {
         keys.root.fill(0);
+        keys.mlDsaKey?.fill(0);
     }
 
     // The signed request of SPEC.md, "Authentication of /db"
     async function authHeader(keys, timestamp, method, path, body) {
         const nonce = toHex(crypto.getRandomValues(new Uint8Array(16)));
         const bodyHash = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", body)));
-        const input = `at.yawk.password/v1/request\n${timestamp}\n${nonce}\n${method}\n${path}\n${bodyHash}\n`;
-        const signature = await crypto.subtle.sign("Ed25519", keys.authKey, encoder.encode(input));
-        return `${timestamp} ${nonce} ${toHex(new Uint8Array(signature))}`;
+        const input = encoder.encode(
+            `at.yawk.password/v${keys.version}/request\n${timestamp}\n${nonce}\n${method}\n${path}\n${bodyHash}\n`);
+        const signature = new Uint8Array(await crypto.subtle.sign("Ed25519", keys.authKey, input));
+        if (keys.version === VERSION_ED25519) {
+            return `${timestamp} ${nonce} ${toHex(signature)}`;
+        }
+        // both signatures, Ed25519 first, in base64 (AuthProtocol.encodeSignature)
+        const mlDsaSignature = (await mlDsa65()).sign(input, keys.mlDsaKey);
+        return `${timestamp} ${nonce} ${toBase64(concat(signature, mlDsaSignature))}`;
+    }
+
+    // A 403 for a signed request: a wrong password, or a signature of a protocol version the server no longer has
+    class WrongVersionCandidate extends Error {
+        constructor(cause) {
+            super(cause.message, {cause});
+        }
     }
 
     function httpError(what, response) {
@@ -138,10 +187,10 @@
         if (body.length !== 1 + SALT_LENGTH) {
             throw new Error("Invalid salt response");
         }
-        if (body[0] !== VERSION) {
+        if (body[0] !== VERSION_ED25519 && body[0] !== VERSION_HYBRID) {
             throw new Error(`Unsupported protocol version ${body[0]}`);
         }
-        return body.slice(1);
+        return {version: body[0], installSalt: body.slice(1)};
     }
 
     // returns the blob and the offset of the server's clock, which the TOTP codes need as well
@@ -163,6 +212,9 @@
             if (response.status === 404) {
                 throw new Error(vault.empty);
             }
+            if (response.status === 403) {
+                throw new WrongVersionCandidate(httpError("Could not fetch the database", response));
+            }
             if (!response.ok) {
                 throw httpError("Could not fetch the database", response);
             }
@@ -175,7 +227,7 @@
         if (blob.length < HEADER_LENGTH + TAG_LENGTH || !equal(blob.subarray(0, 4), MAGIC)) {
             throw new Error("Invalid database: bad header");
         }
-        if (blob[4] !== VERSION) {
+        if (blob[4] !== BLOB_VERSION) {
             throw new Error(`Invalid database: unsupported version ${blob[4]}`);
         }
         if (!equal(blob.subarray(INSTALL_SALT_OFFSET, BLOB_SALT_OFFSET), keys.installSalt)) {
@@ -322,14 +374,32 @@
 
     async function unlock(password, vault, onProgress) {
         onProgress("Fetching salt…");
-        const installSalt = await fetchSalt(vault);
+        const {version, installSalt} = await fetchSalt(vault);
         onProgress("Deriving keys, this can take a while on a slow device…");
         // let the message render: the key derivation blocks this thread
         await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
-        const keys = await deriveKeys(password, installSalt);
+        const keys = await deriveKeys(password, installSalt, version);
         try {
             onProgress("Fetching database…");
-            const {blob, clockOffset} = await fetchDatabase(keys, vault);
+            let fetched;
+            try {
+                fetched = await fetchDatabase(keys, vault);
+            } catch (e) {
+                // A 403 may also mean that the registration was upgraded to version 2 since we read the salt: then
+                // sign for that version and try again, without deriving the root key again
+                const current = await fetchSalt(vault).catch(() => null);
+                if (!(e instanceof WrongVersionCandidate) || current === null || current.version === keys.version ||
+                    !equal(current.installSalt, keys.installSalt)) {
+                    throw e instanceof WrongVersionCandidate ? e.cause : e;
+                }
+                keys.mlDsaKey?.fill(0);
+                const upgraded = await deriveAuthKeys(keys.root, keys.installSalt, current.version);
+                Object.assign(keys, upgraded);
+                fetched = await fetchDatabase(keys, vault).catch(e => {
+                    throw e instanceof WrongVersionCandidate ? e.cause : e;
+                });
+            }
+            const {blob, clockOffset} = fetched;
             onProgress("Decrypting…");
             const data = await decrypt(keys, blob, vault);
             return {

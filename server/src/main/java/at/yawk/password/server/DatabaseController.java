@@ -63,6 +63,28 @@ class DatabaseController {
     }
 
     /**
+     * Replaces an Ed25519 registration with the Ed25519 + ML-DSA-65 one of the same keys (see
+     * {@link DatabaseState#upgrade}). Signed with the old registration. Returns 401/403/429 if the request is rejected
+     * (see {@link SignatureFilter}), 409 if the registration is not of version 1, 400 if the body is not an upgrade of
+     * it.
+     */
+    @Put(uris = { "/upgrade", AuthProtocol.TOTP_VAULT_PREFIX + "/upgrade" }, consumes = MediaType.ALL)
+    @SignatureFilter.Required
+    HttpResponse<?> upgrade(HttpRequest<?> request, @Nullable @Body byte[] registration) throws IOException {
+        DatabaseState state = vaults.forPath(request.getPath());
+        byte[] body = registration == null ? EMPTY : registration;
+        HttpResponse<?> rejection = SignatureFilter.verify(state, request, body);
+        if (rejection != null) {
+            return rejection;
+        }
+        try {
+            return state.upgrade(body) ? HttpResponse.ok() : HttpResponse.status(HttpStatus.CONFLICT);
+        } catch (IllegalArgumentException e) {
+            return HttpResponse.badRequest();
+        }
+    }
+
+    /**
      * Returns the database, 401/403/429 if the request is rejected (see {@link SignatureFilter}), or 404 if no
      * database of this registration has been saved yet.
      */

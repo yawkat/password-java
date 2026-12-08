@@ -3,6 +3,21 @@ rootProject.name = "password"
 dependencyResolutionManagement {
     repositories {
         mavenCentral()
+        // npm tarballs (registry.npmjs.org/@scope/name/-/name-version.tgz), for the web client's ML-DSA, see
+        // server/build.gradle.kts
+        ivy {
+            name = "npm"
+            url = uri("https://registry.npmjs.org/")
+            patternLayout {
+                artifact("[organisation]/[module]/-/[module]-[revision].[ext]")
+            }
+            metadataSources {
+                artifact()
+            }
+            content {
+                includeGroup("@noble")
+            }
+        }
         // Compose Multiplatform depends on androidx artifacts that are only published there
         google {
             content {
